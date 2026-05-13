@@ -1,7 +1,7 @@
 {
     "name": "@qboapi/qbo-mcp-server",
-    "version": "0.0.1",
-    "description": "MCP server implementation for QuickBooks Online integration",
+    "version": "1.0.0",
+    "description": "Read-only fork of intuit/quickbooks-online-mcp-server. Enforces read-only via a registration shim in src/helpers/register-tool.ts. All upstream tools sync verbatim; write tools refuse to register and log a BLOCKED line at startup.",
     "license": "MIT",
     "main": "dist/index.js",
     "type": "module",
