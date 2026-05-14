@@ -32,9 +32,15 @@ const environment = process.env.QUICKBOOKS_ENVIRONMENT || 'sandbox';
 // Fix for Issue #5: Use env var with underscore (QUICKBOOKS_REDIRECT_URI)
 const redirect_uri = process.env.QUICKBOOKS_REDIRECT_URI || 'http://localhost:8000/callback';
 
-// Only throw error if client_id or client_secret is missing
-if (!client_id || !client_secret || !redirect_uri) {
+// Only throw error if client_id or client_secret is missing.
+// When QUICKBOOKS_BROKER_URL is set we delegate auth to a remote broker
+// (see Cabana Command Center src/lib/qbo-token-broker.ts) so these
+// variables are not required locally; only the broker URL/bearer + realm.
+if (!process.env.QUICKBOOKS_BROKER_URL && (!client_id || !client_secret || !redirect_uri)) {
   throw Error("Client ID, Client Secret and Redirect URI must be set in environment variables");
+}
+if (process.env.QUICKBOOKS_BROKER_URL && !process.env.QUICKBOOKS_REALM_ID) {
+  throw Error("QUICKBOOKS_REALM_ID must be set when QUICKBOOKS_BROKER_URL is in use");
 }
 
 class QuickbooksClient {
@@ -224,7 +230,46 @@ class QuickbooksClient {
   // token simultaneously.
   private refreshInFlight?: Promise<{ access_token: string; expires_in: number }>;
 
+  /**
+   * If QUICKBOOKS_BROKER_URL is set we delegate token acquisition to a
+   * remote broker (see cabana-command-center src/lib/qbo-token-broker.ts).
+   * The broker is the single owner of refresh-token rotation across all
+   * QBO consumers, so this client never calls /oauth2/v1/tokens/bearer
+   * directly when the broker is configured.
+   */
+  private async fetchFromBroker(): Promise<{ access_token: string; expires_in: number }> {
+    const url = process.env.QUICKBOOKS_BROKER_URL!;
+    const bearer = process.env.QUICKBOOKS_BROKER_BEARER || '';
+    const resp = await fetch(url, {
+      headers: bearer ? { Authorization: `Bearer ${bearer}` } : {},
+    });
+    if (!resp.ok) {
+      const text = await resp.text();
+      throw new Error(`QBO broker ${url} returned ${resp.status}: ${text.slice(0, 200)}`);
+    }
+    const data = await resp.json() as {
+      access_token: string;
+      expires_at: number;
+      realm_id?: string;
+    };
+    if (data.realm_id) this.realmId = data.realm_id;
+    this.accessToken = data.access_token;
+    const expiresIn = Math.max(60, data.expires_at - Math.floor(Date.now() / 1000));
+    this.accessTokenExpiry = new Date(Date.now() + expiresIn * 1000);
+    return { access_token: data.access_token, expires_in: expiresIn };
+  }
+
   async refreshAccessToken() {
+    // Broker path: skip Intuit refresh entirely; fetch a short-lived access
+    // token from the dashboard. Single-flight wraps the broker call too.
+    if (process.env.QUICKBOOKS_BROKER_URL) {
+      if (this.refreshInFlight) return this.refreshInFlight;
+      this.refreshInFlight = this.fetchFromBroker().finally(() => {
+        this.refreshInFlight = undefined;
+      });
+      return this.refreshInFlight;
+    }
+
     if (!this.refreshToken) {
       await this.startOAuthFlow();
 
@@ -340,8 +385,10 @@ class QuickbooksClient {
 }
 
 export const quickbooksClient = new QuickbooksClient({
-  clientId: client_id,
-  clientSecret: client_secret,
+  // In broker mode these may be undefined; the broker provides access tokens
+  // and the OAuth client is never actually invoked for refresh.
+  clientId: client_id || '',
+  clientSecret: client_secret || '',
   refreshToken: refresh_token,
   realmId: realm_id,
   environment: environment,
